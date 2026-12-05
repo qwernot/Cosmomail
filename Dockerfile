@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Cosmo Mail multi-stage Docker image (Vue 3 frontend + Go single binary)
+# Cosmo Mail multi-stage multi-arch Docker image (linux/amd64, linux/arm64, linux/arm/v7)
 
-# ── Stage 1: Build Frontend ───────────────────────────────────────────────────
-FROM node:22-alpine AS frontend-builder
+# ── Stage 1: Build Frontend (native on BUILDPLATFORM) ─────────────────────────
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 
 WORKDIR /src/web
 RUN corepack enable
@@ -13,12 +13,13 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-# ── Stage 2: Build Go Backend (with embedded frontend) ────────────────────────
-FROM golang:1.25-alpine AS backend-builder
+# ── Stage 2: Cross-compile Go Backend (with embedded frontend) ────────────────
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS backend-builder
 
 ARG APP_VERSION=""
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG TARGETVARIANT=""
 
 WORKDIR /src/server
 
@@ -34,12 +35,17 @@ RUN VERSION="${APP_VERSION}" \
          VERSION="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' /src/version.json | head -n 1)"; \
        fi \
     && VERSION="${VERSION:-dev}" \
-    && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    && GOARM_VAL="" \
+    && if [ "${TARGETARCH}" = "arm" ]; then \
+         GOARM_VAL="${TARGETVARIANT#v}"; \
+         GOARM_VAL="${GOARM_VAL:-7}"; \
+       fi \
+    && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" GOARM="${GOARM_VAL}" \
        go build -trimpath \
          -ldflags="-s -w -X cosmomail/buildinfo.Version=${VERSION} -X main.isProduction=true" \
          -o /out/cosmomail .
 
-# ── Stage 3: Minimal Runtime ──────────────────────────────────────────────────
+# ── Stage 3: Minimal Target-Arch Runtime ──────────────────────────────────────
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata wget \

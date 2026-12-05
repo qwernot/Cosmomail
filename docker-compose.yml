@@ -1,9 +1,10 @@
 services:
   cosmomail:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: cosmomail:latest
+    image: darkver8/cosmomail:latest
+    # 如需本地自行构建，取消下面 build 注释：
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: cosmomail
     restart: unless-stopped
     ports:

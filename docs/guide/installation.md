@@ -4,16 +4,9 @@ Cosmo Mail 支持 Docker / Docker Compose、飞牛 fnOS FPK 以及原生二进�
 
 ## Docker / Docker Compose（推荐）
 
-```bash
-git clone https://github.com/qwernot/Cosmomail.git
-cd Cosmomail
-docker compose up -d --build
-```
-
-或直接使用 `docker run`：
+官方多架构镜像 `darkver8/cosmomail:latest` 支持 `linux/amd64`、`linux/arm64`、`linux/arm/v7`：
 
 ```bash
-docker build -t cosmomail:latest .
 docker run -d \
   --name cosmomail \
   --restart unless-stopped \
@@ -22,7 +15,15 @@ docker run -d \
   -e TZ=Asia/Shanghai \
   -e COSMOMAIL_POLL_INTERVAL=180 \
   -e COSMOMAIL_IDLE_REFRESH=600 \
-  cosmomail:latest
+  darkver8/cosmomail:latest
+```
+
+或使用 Docker Compose：
+
+```bash
+git clone https://github.com/qwernot/Cosmomail.git
+cd Cosmomail
+docker compose up -d
 ```
 
 数据库与附件缓存统一保存在容器 `/data` 目录（宿主机 `./data`），镜像自带 `/health` 健康检查与日志轮转配置。
