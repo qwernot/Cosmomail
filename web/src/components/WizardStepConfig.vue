@@ -193,13 +193,21 @@ const emailPrefix = computed({
     return localForm.email.endsWith(suffix) ? localForm.email.slice(0, -suffix.length) : localForm.email
   },
   set: (val) => {
-    // 多域名下拉模式：拼接选中的域名；单域名模式：拼接固定域名
-    if (hasDomainOptions.value && selectedDomain.value) {
-      localForm.email = `${val}@${selectedDomain.value}`
-    } else if (domain.value) {
-      localForm.email = `${val}@${domain.value}`
+    const trimmed = String(val || '').trim()
+    const suffixDomain = hasDomainOptions.value ? selectedDomain.value : domain.value
+    if (!trimmed) {
+      localForm.email = ''
+      return
+    }
+    if (suffixDomain) {
+      // 防止用户直接粘贴完整邮箱（如 491298200@qq.com）导致拼出 @qq.com@qq.com
+      const suffix = '@' + suffixDomain.toLowerCase()
+      const cleanPrefix = trimmed.toLowerCase().endsWith(suffix)
+        ? trimmed.slice(0, -suffix.length)
+        : trimmed
+      localForm.email = cleanPrefix.includes('@') ? cleanPrefix : `${cleanPrefix}@${suffixDomain}`
     } else {
-      localForm.email = val
+      localForm.email = trimmed
     }
   }
 })

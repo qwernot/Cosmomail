@@ -272,7 +272,7 @@
         <div class="setting-row">
           <div class="setting-info">
             <strong>加载远程图片</strong>
-            <small>默认不加载以保护隐私，开启后可查看内嵌图片</small>
+            <small>默认开启以查看邮件内嵌图片，关闭可阻止远程图片加载以保护隐私</small>
           </div>
           <label class="toggle-switch">
             <input type="checkbox" :checked="mailLoadImages" @change.prevent="appStore.setMailLoadImages(!mailLoadImages)" />

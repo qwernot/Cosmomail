@@ -277,7 +277,7 @@ export const useAppStore = defineStore('app', () => {
 
   // --- 邮件渲染设置 ---
   const mailButtonCenter = ref(true)    // 按钮自动居中
-  const mailLoadImages = ref(false)     // 加载远程图片
+  const mailLoadImages = ref(true)      // 加载远程图片（默认开启）
   const mailFontSize = ref('medium')   // 'small' | 'medium' | 'large'
   const mailRenderMode = ref('inline') // 'inline' | 'iframe'
   const mailPageSize = ref(20)         // 每页显示邮件数量
