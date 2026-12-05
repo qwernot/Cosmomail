@@ -56,3 +56,21 @@ func TestIMAPClientCloseBypassesProtocolShutdown(t *testing.T) {
 		t.Fatal("IMAP transport close blocked")
 	}
 }
+
+func TestWaitGreetingBeforeLogin(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	client := imapclient.New(clientConn, nil)
+
+	// 模拟 QQ 邮箱：短暂延迟后才发出 * OK 欢迎语，确保 WaitGreeting 会完整等待
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1 AUTH=LOGIN] QQMail XMIMAP4Server ready\r\n"))
+	}()
+
+	if err := client.WaitGreeting(); err != nil {
+		t.Fatalf("WaitGreeting failed: %v", err)
+	}
+}

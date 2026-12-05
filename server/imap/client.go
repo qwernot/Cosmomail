@@ -122,7 +122,15 @@ func dialIMAPTLS(account *models.MailAccount, addr string, tlsConfig *tls.Config
 	if options == nil {
 		options = &imapclient.Options{}
 	}
-	return imapclient.New(tlsConn, options), tlsConn, nil
+	client := imapclient.New(tlsConn, options)
+	// RFC 3501/9051 要求客户端必须先收到服务端 * OK 欢迎语后再发送 LOGIN 等命令。
+	// go-imap/v2 的 Login() 不会自动等待 greeting，导致在 RTT 稍高时抢发 T1 LOGIN；
+	// QQ 邮箱 XMIMAP4Server 会直接丢弃 greeting 前到达的命令，引发登录永久挂起直至超时。
+	if err := client.WaitGreeting(); err != nil {
+		_ = tlsConn.Close()
+		return nil, nil, fmt.Errorf("等待 IMAP 服务端欢迎语失败 (%s): %w", addr, err)
+	}
+	return client, tlsConn, nil
 }
 
 // NewMailClient 根据协议类型创建对应的邮件客户端（IMAP / POP3）
