@@ -1,0 +1,33 @@
+services:
+  cosmomail:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cosmomail:latest
+    container_name: cosmomail
+    restart: unless-stopped
+    ports:
+      - "${COSMOMAIL_EXTERNAL_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      COSMOMAIL_ENV: production
+      COSMOMAIL_HOST: 0.0.0.0
+      COSMOMAIL_PORT: 8080
+      COSMOMAIL_DSN: /data/cosmomail.db
+      # IMAP 同步策略（默认 180s 长连接轮询、600s IDLE 刷新，避免触发 QQ/163 频率风控）
+      COSMOMAIL_POLL_INTERVAL: ${COSMOMAIL_POLL_INTERVAL:-180}
+      COSMOMAIL_IDLE_REFRESH: ${COSMOMAIL_IDLE_REFRESH:-600}
+      COSMOMAIL_IDLE_ENABLED: ${COSMOMAIL_IDLE_ENABLED:-true}
+      COSMOMAIL_MAX_CONCURRENT: ${COSMOMAIL_MAX_CONCURRENT:-10}
+      COSMOMAIL_SYNC_BATCH_SIZE: ${COSMOMAIL_SYNC_BATCH_SIZE:-50}
+      # 可选：自定义固定密钥（留空则首次启动自动生成并持久化到数据库）
+      # COSMOMAIL_JWT_SECRET: ""
+      # COSMOMAIL_ENCRYPT_KEY: ""
+      # COSMOMAIL_CORS_ORIGINS: "https://mail.example.com"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -14,6 +14,18 @@ import (
 // AttachmentDir is the only directory in which downloaded attachment files may live.
 var AttachmentDir = filepath.Join(".", "data", "attachments")
 
+// SetDataDir aligns AttachmentDir with the configured database/data directory
+// so Docker (/data) and fnOS FPK (${TRIM_PKGVAR}/data) always store DB and
+// attachments together in the same writable persistent directory.
+func SetDataDir(dataDir string) {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" || dir == "." {
+		AttachmentDir = filepath.Join(".", "data", "attachments")
+		return
+	}
+	AttachmentDir = filepath.Join(dir, "attachments")
+}
+
 // AttachmentPath builds a deterministic path without using the untrusted mail filename
 // as a path component. The original extension is kept only when it is short and safe.
 func AttachmentPath(mailID uint, discriminator, filename string) string {

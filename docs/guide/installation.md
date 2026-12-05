@@ -1,6 +1,31 @@
 # 安装部署
 
-Cosmo Mail 仅提供原生二进制部署，不包含容器或 NAS 专用安装包。
+Cosmo Mail 支持 Docker / Docker Compose、飞牛 fnOS FPK 以及原生二进制部署。
+
+## Docker / Docker Compose（推荐）
+
+```bash
+git clone https://github.com/qwernot/Cosmomail.git
+cd Cosmomail
+docker compose up -d --build
+```
+
+或直接使用 `docker run`：
+
+```bash
+docker build -t cosmomail:latest .
+docker run -d \
+  --name cosmomail \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -v "$(pwd)/data:/data" \
+  -e TZ=Asia/Shanghai \
+  -e COSMOMAIL_POLL_INTERVAL=180 \
+  -e COSMOMAIL_IDLE_REFRESH=600 \
+  cosmomail:latest
+```
+
+数据库与附件缓存统一保存在容器 `/data` 目录（宿主机 `./data`），镜像自带 `/health` 健康检查与日志轮转配置。
 
 ## 一键安装（Linux / macOS）
 
@@ -50,7 +75,8 @@ $env:COSMOMAIL_DSN = "data/cosmomail.db"
 |---|---:|---|
 | `COSMOMAIL_PORT` | `8080` | Web 服务端口 |
 | `COSMOMAIL_DSN` | `data/cosmomail.db` | SQLite 数据库路径 |
-| `COSMOMAIL_POLL_INTERVAL` | `60` | IDLE 校验及降级轮询间隔（秒） |
+| `COSMOMAIL_POLL_INTERVAL` | `180` | 轮询间隔（秒，长连接复用，最低 30 秒） |
+| `COSMOMAIL_IDLE_REFRESH` | `600` | IDLE 安全刷新间隔（秒，范围 60–1500） |
 | `COSMOMAIL_IDLE_ENABLED` | `true` | 启用 IMAP IDLE |
 | `COSMOMAIL_MAX_CONCURRENT` | `10` | 最大同步并发数 |
 | `COSMOMAIL_SYNC_BATCH_SIZE` | `50` | 单次同步处理上限 |

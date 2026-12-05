@@ -5,7 +5,6 @@ package handlers
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
 	"cosmomail/services"
@@ -370,31 +369,34 @@ func (h *MailHandler) Send(c *fiber.Ctx) error {
 
 	// 发送成功后，保存邮件记录到数据库（folder=sent）
 	senderEmail, _ := h.service.GetAccountEmail(req.AccountID)
-	toJSON, _ := json.Marshal(req.To)
-	ccJSON, _ := json.Marshal(req.Cc)
+	toStr := strings.Join(req.To, ", ")
+	ccStr := strings.Join(req.Cc, ", ")
 
 	sentMail := models.Mail{
-		AccountID:  req.AccountID,
-		MessageID:  result.MessageID,
-		Folder:     "sent",
-		From:       senderEmail,
-		To:         string(toJSON),
-		Cc:         string(ccJSON),
-		Subject:    req.Subject,
-		TextBody:   sql.NullString{String: req.Body, Valid: req.Body != ""},
-		SentAt:     time.Now(),
-		IsRead:     true,
+		AccountID: req.AccountID,
+		MessageID: result.MessageID,
+		Folder:    "sent",
+		From:      senderEmail,
+		To:        toStr,
+		Cc:        ccStr,
+		Subject:   req.Subject,
+		TextBody:  sql.NullString{String: req.Body, Valid: req.Body != ""},
+		SentAt:    time.Now(),
+		IsRead:    true,
 	}
 	if req.HTMLBody != "" {
 		sentMail.HTMLBody = sql.NullString{String: req.HTMLBody, Valid: true}
 	}
+	saved := true
 	if err := h.service.SaveSentMail(&sentMail); err != nil {
-		// 保存失败不回滚发送结果，仅记录日志
+		// 保存失败不回滚发送结果，但记录日志并在响应中返回提示
+		saved = false
 		log.Printf("[WARN] 保存已发送邮件记录失败: %v", err)
 	}
 
 	return c.JSON(fiber.Map{
 		"success":   true,
+		"saved":     saved,
 		"message":   "邮件已成功发送",
 		"messageId": result.MessageID,
 	})

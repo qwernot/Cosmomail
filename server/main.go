@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"cosmomail/oauth2"
 	"cosmomail/routes"
 	"cosmomail/sse"
+	"cosmomail/storage"
 
 	"github.com/emersion/go-message"
 	"github.com/gofiber/fiber/v2"
@@ -41,8 +43,10 @@ func main() {
 	//       双重编码(Mojibake)：GBK→UTF-8→Latin-1→UTF-8 = 乱码
 	//       我们在 fetcher.go 的 decodeTextContentWithCharset() 中自行正确解码
 	message.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
-		cs := strings.ToLower(strings.Trim(charset, "\"' \t"))
-		log.Printf("🔍 [global-CharsetReader] called with charset=%q, normalized=%q → PASSTHROUGH (raw bytes)", charset, cs)
+		if !strings.EqualFold(os.Getenv("COSMOMAIL_ENV"), "production") {
+			cs := strings.ToLower(strings.Trim(charset, "\"' \t"))
+			log.Printf("🔍 [global-CharsetReader] called with charset=%q, normalized=%q → PASSTHROUGH (raw bytes)", charset, cs)
+		}
 		// ⭐ 一律透传，返回原始字节流，由调用方自行解码
 		return input, nil
 	}
@@ -53,6 +57,9 @@ func main() {
 	}
 	// 加载配置
 	cfg := config.Load()
+
+	// 将附件目录与数据库所在的数据目录对齐（兼容 Docker /data 与飞牛 FPK）
+	storage.SetDataDir(filepath.Dir(cfg.Database.DSN))
 
 	// 初始化数据库
 	db := database.Init(cfg.Database.DSN)

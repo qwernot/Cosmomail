@@ -124,7 +124,7 @@ func (a *MailAccount) setDefaultValues() {
 		a.SmtpPort = DefaultSmtpPort(a.ImapHost)
 	}
 	if a.SmtpHost == "" && a.ImapHost != "" {
-		a.SmtpHost = inferSMTPHost(a.ImapHost)
+		a.SmtpHost = InferSMTPHost(a.ImapHost)
 	}
 	if a.SyncMode == "" {
 		a.SyncMode = "unread"
@@ -214,8 +214,8 @@ func DefaultSmtpPort(imapHost string) int {
 	return 587 // 默认使用STARTTLS端口
 }
 
-// inferSMTPHost 根据收信服务器地址推断SMTP服务器地址
-func inferSMTPHost(imapHost string) string {
+// InferSMTPHost 根据收信服务器地址推断SMTP服务器地址
+func InferSMTPHost(imapHost string) string {
 	if smtpHost, ok := smtpHostMap[imapHost]; ok {
 		return smtpHost
 	}

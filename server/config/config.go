@@ -35,7 +35,8 @@ type DatabaseConfig struct {
 
 // IMAPConfig IMAP 同步配置
 type IMAPConfig struct {
-	PollInterval      int   // 定时轮询间隔（秒），默认 60
+	PollInterval      int   // 定时轮询间隔（秒），默认 180
+	IdleRefreshSec    int   // IDLE 安全刷新间隔（秒），默认 600（10 分钟）
 	IDLEEnabled       bool  // 是否启用 IDLE，默认 true
 	MaxConcurrent     int   // 最大并发连接数，默认 10
 	SyncBatchSize     int   // 每次拉取邮件数量上限，默认 50
@@ -104,10 +105,17 @@ func Load() *Config {
 		}
 	}
 
-	pollInterval := 60
+	pollInterval := 180
 	if v := os.Getenv("COSMOMAIL_POLL_INTERVAL"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil && p > 10 {
+		if p, err := strconv.Atoi(v); err == nil && p >= 30 {
 			pollInterval = p
+		}
+	}
+
+	idleRefreshSec := 600
+	if v := os.Getenv("COSMOMAIL_IDLE_REFRESH"); v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p >= 60 && p <= 1500 {
+			idleRefreshSec = p
 		}
 	}
 
@@ -173,6 +181,7 @@ func Load() *Config {
 		},
 		IMAP: IMAPConfig{
 			PollInterval:      pollInterval,
+			IdleRefreshSec:    idleRefreshSec,
 			IDLEEnabled:       getEnvBool("COSMOMAIL_IDLE_ENABLED", true),
 			MaxConcurrent:     maxConcurrent,
 			SyncBatchSize:     syncBatchSize,

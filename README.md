@@ -12,6 +12,18 @@ Cosmo Mail 使用 Go、SQLite 和 Vue 3 构建，支持 IMAP IDLE、UID 增量�
 
 ## 快速部署
 
+### Docker Compose（推荐）
+
+```bash
+git clone https://github.com/qwernot/Cosmomail.git
+cd Cosmomail
+docker compose up -d --build
+```
+
+默认监听 `8080` 端口（可通过 `COSMOMAIL_EXTERNAL_PORT` 覆盖），SQLite 数据库与附件缓存均持久化在 `./data` 目录。
+
+### 一键脚本（Linux / macOS）
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qwernot/Cosmomail/main/deploy.sh | sudo bash
 ```

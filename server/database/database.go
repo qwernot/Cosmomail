@@ -221,16 +221,59 @@ func cleanupDuplicateMails(db *gorm.DB) {
 	// GORM 默认命名为 uniq_mails_message_id
 	db.Exec("DROP INDEX IF EXISTS uniq_mails_message_id")
 
-	// 步骤4：创建复合唯一索引（如果不存在）
-	// 确保 account_id + folder + message_uid 三元组唯一，防止重复入库
+	// 步骤4：创建复合唯一索引（仅约束 message_uid > 0 的远端同步邮件）
+	// 重要：本地通过 SMTP 发送并保存的邮件 message_uid = 0；旧版全表唯一索引会导致
+	// 每个账号只能保存第 1 封已发送邮件，第 2 封起全部触发 UNIQUE constraint failed。
+	// 检查现有索引定义，如缺少 WHERE message_uid > 0 则自动重建。
+	var existingIndexSQL string
+	db.Raw("SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='index' AND name='idx_mails_account_folder_uid'").Scan(&existingIndexSQL)
+	if existingIndexSQL != "" && !containsCaseInsensitive(existingIndexSQL, "WHERE") {
+		if err := db.Exec("DROP INDEX IF EXISTS idx_mails_account_folder_uid").Error; err != nil {
+			log.Printf("⚠️  [迁移] 删除旧版复合唯一索引失败: %v", err)
+		} else {
+			log.Printf("🔄 [迁移] 检测到旧版全表唯一索引 idx_mails_account_folder_uid，正在升级为部分唯一索引 (WHERE message_uid > 0)")
+		}
+	}
+
 	result = db.Exec(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_mails_account_folder_uid
 		ON mails(account_id, folder, message_uid)
+		WHERE message_uid > 0
 	`)
 	if result.Error != nil {
 		log.Printf("⚠️  [迁移] 创建复合唯一索引失败（可能存在残留重复数据，不影响运行）: %v", result.Error)
 		log.Printf("⚠️  [迁移] 建议手动执行: DELETE FROM mails WHERE id NOT IN (SELECT MIN(id) FROM mails WHERE message_uid > 0 GROUP BY account_id, folder, message_uid) AND message_uid > 0; 然后重启")
 	} else {
-		log.Printf("✅ [迁移] 复合唯一索引 idx_mails_account_folder_uid 已就绪")
+		log.Printf("✅ [迁移] 复合唯一索引 idx_mails_account_folder_uid (WHERE message_uid > 0) 已就绪")
 	}
+}
+
+func containsCaseInsensitive(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	if len(s) < len(sub) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(sub); i++ {
+		matched := true
+		for j := 0; j < len(sub); j++ {
+			a := s[i+j]
+			b := sub[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }

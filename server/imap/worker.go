@@ -173,21 +173,125 @@ func (p *WorkerPool) RestartWorker(account *models.MailAccount) {
 
 // AccountWorker 单个邮箱账号的同步 Worker
 type AccountWorker struct {
-	account         *models.MailAccount
-	db              *gorm.DB
-	config          *config.Config
-	sem             chan struct{}
-	shutdownCh      chan struct{}
-	stopCh          chan struct{} // 该 Worker 的独立停止通道
-	syncCh          chan struct{} // 手动/外部触发，容量1用于合并重复请求
-	stopOnce        sync.Once
-	idleUnsupported bool // 标记该账号是否不支持IDLE（避免重复尝试）
-	activeMu        sync.Mutex
-	activeIMAP      *IMAPClient
-	activeSince     time.Time
+	account               *models.MailAccount
+	db                    *gorm.DB
+	config                *config.Config
+	sem                   chan struct{}
+	shutdownCh            chan struct{}
+	stopCh                chan struct{} // 该 Worker 的独立停止通道
+	syncCh                chan struct{} // 手动/外部触发，容量1用于合并重复请求
+	stopOnce              sync.Once
+	idleUnsupported       bool // 标记该账号是否不支持IDLE（避免重复尝试）
+	activeMu              sync.Mutex
+	activeIMAP            *IMAPClient
+	activeSince           time.Time
+	activeTimeout         time.Duration
+	pollClient            *IMAPClient // 轮询模式复用的长连接，避免每次轮询重复 LOGIN
+	sentMailbox           string      // 缓存已解析的 \Sent 文件夹名
+	sentMailboxChecked    bool
+	consecutiveErrors     int
+	consecutiveAuthErrors int
+	authCircuitOpen       bool
 }
 
-const imapOperationTimeout = 2 * time.Minute
+const (
+	imapLoginTimeout         = 30 * time.Second
+	imapOperationTimeout     = 2 * time.Minute
+	hostLoginMinInterval     = 4 * time.Second
+	maxConsecutiveAuthErrors = 3
+)
+
+// hostLoginPacer 按 IMAP 主机名限制新建登录速率，防止同域名多账号（如多个 QQ 邮箱）
+// 在同一秒并发 LOGIN 触发服务端频率风控。
+var (
+	hostLoginMu   sync.Mutex
+	hostNextLogin = make(map[string]time.Time)
+)
+
+func waitForHostLoginSlot(host string, stopCh, shutdownCh <-chan struct{}) bool {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return true
+	}
+
+	hostLoginMu.Lock()
+	now := time.Now()
+	slot := hostNextLogin[key]
+	if slot.Before(now) {
+		slot = now
+	}
+	hostNextLogin[key] = slot.Add(hostLoginMinInterval)
+	wait := time.Until(slot)
+	hostLoginMu.Unlock()
+
+	if wait <= 0 {
+		return true
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-stopCh:
+		return false
+	case <-shutdownCh:
+		return false
+	}
+}
+
+// isAuthError 判断错误是否为明确的凭证/风控认证失败（继续高频重试只会加剧风控）
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	authKeywords := []string{
+		"authenticationfailed",
+		"invalid credentials",
+		"login fail",
+		"please log in via your web browser",
+		"unsafe login",
+		"password is incorrect",
+		"account is abnormal",
+		"service is not open",
+		"application-specific password",
+		"密码为空",
+		"无法获取有效的 accesstoken",
+		"授权码",
+	}
+	for _, kw := range authKeywords {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// nextRetryDelay 计算指数退避间隔：正常时使用基础间隔，连续出错逐步拉长至 30 分钟封顶
+func nextRetryDelay(baseInterval time.Duration, consecutiveErrors int) time.Duration {
+	if baseInterval <= 0 {
+		baseInterval = 3 * time.Minute
+	}
+	if consecutiveErrors <= 0 {
+		return baseInterval
+	}
+	steps := []time.Duration{
+		2 * time.Minute,
+		5 * time.Minute,
+		15 * time.Minute,
+		30 * time.Minute,
+	}
+	idx := consecutiveErrors - 1
+	if idx >= len(steps) {
+		idx = len(steps) - 1
+	}
+	delay := steps[idx]
+	if delay < baseInterval {
+		return baseInterval
+	}
+	return delay
+}
 
 // NewAccountWorker 创建新的账号 Worker
 func NewAccountWorker(account *models.MailAccount, db *gorm.DB, cfg *config.Config, sem chan struct{}, shutdownCh chan struct{}) *AccountWorker {
@@ -203,7 +307,7 @@ func NewAccountWorker(account *models.MailAccount, db *gorm.DB, cfg *config.Conf
 	host := strings.ToLower(strings.TrimSpace(account.ImapHost))
 	if pollingOnlyServers[host] {
 		w.idleUnsupported = true
-		log.Printf("⚡ %s (%s) 使用 %d 秒快速增量轮询", account.Email, account.ImapHost, cfg.IMAP.PollInterval)
+		log.Printf("⚡ %s (%s) 使用 %d 秒长连接增量轮询", account.Email, account.ImapHost, cfg.IMAP.PollInterval)
 		return w
 	}
 
@@ -217,14 +321,17 @@ func NewAccountWorker(account *models.MailAccount, db *gorm.DB, cfg *config.Conf
 	return w
 }
 
-// Run 启动 Worker 主循环：先做一次全量同步，然后进入 IDLE（仅 IMAP）或轮询模式
+// Run 启动 Worker 主循环：先做一次同步，然后进入 IDLE（仅 IMAP）或长连接轮询模式
 func (w *AccountWorker) Run() {
-	defer log.Printf("⏹️  Worker 退出: %s", w.account.Email)
+	defer func() {
+		w.closePollClient(true)
+		log.Printf("⏹️  Worker 退出: %s", w.account.Email)
+	}()
 	watchdogDone := make(chan struct{})
 	defer close(watchdogDone)
 	go w.watchdogLoop(watchdogDone)
 
-	// 首次全量同步
+	// 首次同步
 	w.syncOnce()
 
 	for {
@@ -232,22 +339,37 @@ func (w *AccountWorker) Run() {
 			return
 		}
 
+		// 若连续认证失败已触发熔断，则暂停自动轮询，等待用户更新凭证或手动触发同步
+		if w.authCircuitOpen {
+			select {
+			case <-w.syncCh:
+				log.Printf("🔄 收到手动同步请求，重置认证熔断并重试: %s", w.account.Email)
+				w.resetErrorState()
+				w.syncOnce()
+			case <-w.stopCh:
+				return
+			case <-w.shutdownCh:
+				return
+			}
+			continue
+		}
+
 		if w.isIMAP() && w.config.IMAP.IDLEEnabled && !w.isIDLEUnsupported() {
 			if err := w.idleLoop(); err != nil {
 				errMsg := strings.ToLower(err.Error())
 				if strings.Contains(errMsg, "bad") || strings.Contains(errMsg, "not support") || strings.Contains(errMsg, "not allowed") {
 					w.markIDLEUnsupported()
-					log.Printf("⚠️  %s (%s) 不支持 IDLE，切换为可靠轮询: %v", w.account.Email, w.account.ImapHost, err)
-				} else {
-					log.Printf("⚠️  IDLE 异常 (%s): %v，30 秒后重连", w.account.Email, err)
-					select {
-					case <-time.After(30 * time.Second):
-					case <-w.syncCh:
-					case <-w.stopCh:
-						return
-					case <-w.shutdownCh:
-						return
-					}
+					log.Printf("⚠️  %s (%s) 不支持 IDLE，切换为长连接轮询: %v", w.account.Email, w.account.ImapHost, err)
+					continue
+				}
+				w.recordError(err)
+				if w.authCircuitOpen {
+					continue
+				}
+				delay := nextRetryDelay(30*time.Second, w.consecutiveErrors)
+				log.Printf("⚠️  IDLE 异常 (%s): %v，%v 后重连（连续失败 %d 次）", w.account.Email, err, delay, w.consecutiveErrors)
+				if !w.waitOrSync(delay) {
+					return
 				}
 				continue
 			}
@@ -258,21 +380,65 @@ func (w *AccountWorker) Run() {
 			continue
 		}
 
-		timer := time.NewTimer(time.Duration(w.config.IMAP.PollInterval) * time.Second)
-		select {
-		case <-timer.C:
-		case <-w.syncCh:
-			if !timer.Stop() {
-				<-timer.C
-			}
-		case <-w.stopCh:
-			timer.Stop()
-			return
-		case <-w.shutdownCh:
-			timer.Stop()
+		basePoll := time.Duration(w.config.IMAP.PollInterval) * time.Second
+		delay := nextRetryDelay(basePoll, w.consecutiveErrors)
+		if w.consecutiveErrors > 0 {
+			log.Printf("⏳ %s 进入退避等待 %v（连续失败 %d 次）", w.account.Email, delay, w.consecutiveErrors)
+		}
+		if !w.waitOrSync(delay) {
 			return
 		}
 		w.syncOnce()
+	}
+}
+
+func (w *AccountWorker) waitOrSync(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-w.syncCh:
+		w.resetErrorState()
+		return true
+	case <-w.stopCh:
+		return false
+	case <-w.shutdownCh:
+		return false
+	}
+}
+
+func (w *AccountWorker) resetErrorState() {
+	w.consecutiveErrors = 0
+	w.consecutiveAuthErrors = 0
+	w.authCircuitOpen = false
+}
+
+func (w *AccountWorker) recordError(err error) {
+	w.consecutiveErrors++
+	w.updateAccountStatus("error", err.Error())
+	if isAuthError(err) {
+		w.consecutiveAuthErrors++
+		if w.consecutiveAuthErrors >= maxConsecutiveAuthErrors {
+			w.authCircuitOpen = true
+			log.Printf("⛔ %s 连续认证失败 %d 次，已暂停自动重试（请检查授权码/密码并保存配置或手动触发同步以恢复）",
+				w.account.Email, w.consecutiveAuthErrors)
+		}
+	} else {
+		w.consecutiveAuthErrors = 0
+	}
+}
+
+func (w *AccountWorker) closePollClient(graceful bool) {
+	if w.pollClient == nil {
+		return
+	}
+	c := w.pollClient
+	w.pollClient = nil
+	if graceful {
+		c.GracefulClose()
+	} else {
+		c.ForceClose()
 	}
 }
 
@@ -305,46 +471,118 @@ func (w *AccountWorker) syncOnce() {
 		log.Printf("❌ 无法获取账号信息 (ID=%d): %v", w.account.ID, err)
 		return
 	}
+	// 如果服务器地址或用户名变化，丢弃旧的长连接和缓存的文件夹名
+	if w.account != nil && (fresh.ImapHost != w.account.ImapHost || fresh.Port != w.account.Port || fresh.Username != w.account.Username) {
+		w.closePollClient(true)
+		w.sentMailbox = ""
+		w.sentMailboxChecked = false
+	}
 	w.account = &fresh
 
-	// 根据协议创建对应的邮件客户端
-	client, err := NewMailClient(w.account, w.config)
-	if err != nil {
-		w.updateAccountStatus("error", err.Error())
-		return
-	}
-	if imapClient, ok := client.(*IMAPClient); ok {
-		w.setActiveIMAP(imapClient)
-		defer w.clearActiveIMAP(imapClient)
-		if deadlineErr := imapClient.SetDeadline(time.Now().Add(imapOperationTimeout)); deadlineErr != nil {
-			client.Close()
-			w.updateAccountStatus("error", fmt.Sprintf("设置 IMAP 操作超时失败: %v", deadlineErr))
-			return
+	// 轮询模式下优先复用已认证的 IMAP 长连接，避免每轮重新 LOGIN 触发 QQ/163 频率风控
+	usePersistentIMAP := w.isIMAP() && (!w.config.IMAP.IDLEEnabled || w.isIDLEUnsupported())
+
+	var client MailClient
+	var imapClient *IMAPClient
+	reused := false
+
+	if usePersistentIMAP && w.pollClient != nil {
+		w.pollClient.Account = w.account
+		if err := w.pollClient.Noop(); err == nil {
+			imapClient = w.pollClient
+			client = imapClient
+			reused = true
+		} else {
+			w.closePollClient(false)
 		}
 	}
-	defer client.Close()
 
-	// 认证
-	if err := client.Authenticate(); err != nil {
-		w.updateAccountStatus("error", err.Error())
-		return
+	if !reused {
+		if w.isIMAP() {
+			if !waitForHostLoginSlot(w.account.ImapHost, w.stopCh, w.shutdownCh) {
+				return
+			}
+		}
+		var err error
+		client, err = NewMailClient(w.account, w.config)
+		if err != nil {
+			w.recordError(err)
+			return
+		}
+		if ic, ok := client.(*IMAPClient); ok {
+			imapClient = ic
+		}
+	}
+
+	keepConn := false
+	defer func() {
+		if imapClient != nil {
+			w.clearActiveIMAP(imapClient)
+			if keepConn {
+				_ = imapClient.SetDeadline(time.Time{})
+				w.pollClient = imapClient
+				return
+			}
+			if w.pollClient == imapClient {
+				w.pollClient = nil
+			}
+			imapClient.GracefulClose()
+			return
+		}
+		if client != nil {
+			client.Close()
+		}
+	}()
+
+	if imapClient != nil {
+		if !reused {
+			w.setActiveIMAP(imapClient, imapLoginTimeout)
+			if deadlineErr := imapClient.SetDeadline(time.Now().Add(imapLoginTimeout)); deadlineErr != nil {
+				imapClient.ForceClose()
+				w.recordError(fmt.Errorf("设置 IMAP 登录超时失败: %w", deadlineErr))
+				return
+			}
+			if err := imapClient.Authenticate(); err != nil {
+				imapClient.ForceClose()
+				w.recordError(err)
+				return
+			}
+		}
+
+		// 认证通过后再放宽到同步操作超时
+		w.setActiveIMAP(imapClient, imapOperationTimeout)
+		if deadlineErr := imapClient.SetDeadline(time.Now().Add(imapOperationTimeout)); deadlineErr != nil {
+			imapClient.ForceClose()
+			w.recordError(fmt.Errorf("设置 IMAP 操作超时失败: %w", deadlineErr))
+			return
+		}
+	} else {
+		// POP3 认证
+		if err := client.Authenticate(); err != nil {
+			w.recordError(err)
+			return
+		}
 	}
 
 	// 根据协议选择对应的拉取器执行同步
 	var count int
+	var err error
 	var syncedIDs []uint // 本次同步成功入库的邮件ID（webhook精确推送用）
 	if w.isIMAP() {
 		// INBOX is latency-sensitive: notify the UI before the lower-priority Sent sync.
-		imapClient := client.(*IMAPClient)
 		fetcher := NewFetcher(w.db, w.config)
 		count, err = fetcher.SyncMailbox(imapClient)
 		if err == nil {
 			if count > 0 {
 				w.notifyNewMails(count, fetcher.SyncedMailIDs)
 			}
-			// 继续同步已发送文件夹（失败不阻止主流程）
+			// 首次解析并缓存已发送文件夹名称（自动识别 \Sent 特殊属性，兼容 Gmail/163/QQ）
+			if !w.sentMailboxChecked {
+				w.sentMailbox = imapClient.ResolveSentMailbox()
+				w.sentMailboxChecked = true
+			}
 			sentFetcher := NewFetcher(w.db, w.config)
-			if sentCount, sentErr := sentFetcher.SyncSentMailbox(imapClient); sentErr == nil {
+			if sentCount, sentErr := sentFetcher.SyncSentMailboxWithName(imapClient, w.sentMailbox); sentErr == nil {
 				count += sentCount
 			}
 		}
@@ -357,11 +595,20 @@ func (w *AccountWorker) syncOnce() {
 	}
 
 	if err != nil {
-		w.updateAccountStatus("error", err.Error())
+		if imapClient != nil {
+			imapClient.ForceClose()
+		}
+		w.recordError(err)
 		return
 	}
 
-	// 同步成功，更新状态和时间
+	// 轮询模式同步成功后保留长连接供下轮复用
+	if usePersistentIMAP && imapClient != nil {
+		keepConn = true
+	}
+
+	// 同步成功，重置错误计数并更新状态和时间
+	w.resetErrorState()
 	now := time.Now()
 	w.db.Model(&models.MailAccount{}).Where("id = ?", w.account.ID).
 		Updates(map[string]interface{}{
@@ -380,10 +627,14 @@ func (w *AccountWorker) syncOnce() {
 	sse.PublishMailSynced(w.account.ID, w.account.Email)
 }
 
-func (w *AccountWorker) setActiveIMAP(client *IMAPClient) {
+func (w *AccountWorker) setActiveIMAP(client *IMAPClient, timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = imapOperationTimeout
+	}
 	w.activeMu.Lock()
 	w.activeIMAP = client
 	w.activeSince = time.Now()
+	w.activeTimeout = timeout
 	w.activeMu.Unlock()
 }
 
@@ -392,6 +643,7 @@ func (w *AccountWorker) clearActiveIMAP(client *IMAPClient) {
 	if w.activeIMAP == client {
 		w.activeIMAP = nil
 		w.activeSince = time.Time{}
+		w.activeTimeout = 0
 	}
 	w.activeMu.Unlock()
 }
@@ -400,7 +652,7 @@ func (w *AccountWorker) clearActiveIMAP(client *IMAPClient) {
 // library call wedges while holding an internal lock, closing the raw TLS
 // transport forces the command to unwind and lets the next poll reconnect.
 func (w *AccountWorker) watchdogLoop(done <-chan struct{}) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -408,8 +660,12 @@ func (w *AccountWorker) watchdogLoop(done <-chan struct{}) {
 			w.activeMu.Lock()
 			client := w.activeIMAP
 			activeSince := w.activeSince
+			activeTimeout := w.activeTimeout
 			w.activeMu.Unlock()
-			if client != nil && !activeSince.IsZero() && time.Since(activeSince) > imapOperationTimeout+15*time.Second {
+			if activeTimeout <= 0 {
+				activeTimeout = imapOperationTimeout
+			}
+			if client != nil && !activeSince.IsZero() && time.Since(activeSince) > activeTimeout+10*time.Second {
 				log.Printf("⏱️  IMAP 操作超时 (%s)，强制断开并重建连接", client.Account.Email)
 				client.ForceClose()
 			}
@@ -551,16 +807,29 @@ func (w *AccountWorker) markIDLEUnsupported() {
 //  2. 收到 EXISTS 后立即关闭 IDLE，返回主循环执行 syncOnce()
 //  3. 如果 25 分钟无事件则自动重启 IDLE（IMAP 规定最长 29 分钟）
 func (w *AccountWorker) idleLoop() error {
+	if !waitForHostLoginSlot(w.account.ImapHost, w.stopCh, w.shutdownCh) {
+		return nil
+	}
+
 	// 创建带 UnilateralDataHandler 的 IMAP 客户端
 	// 用于接收服务器的单方面数据推送 (EXISTS, FETCH, EXPUNGE 等)
-	mailboxCh := make(chan struct{}, 1) // 非缓冲: 收到 EXISTS 时通知
+	mailboxCh := make(chan struct{}, 1) // 收到 EXISTS 时通知
 
 	client, err := w.newIMAPClientWithHandler(mailboxCh)
 	if err != nil {
 		return err
 	}
-	defer client.Close()
+	graceful := false
+	defer func() {
+		if graceful {
+			client.GracefulClose()
+		} else {
+			client.ForceClose()
+		}
+	}()
 
+	// 登录与选箱阶段使用短超时，防止服务端挂起
+	_ = client.SetDeadline(time.Now().Add(imapLoginTimeout))
 	if err := client.Authenticate(); err != nil {
 		return err
 	}
@@ -569,6 +838,7 @@ func (w *AccountWorker) idleLoop() error {
 	if err != nil {
 		return err
 	}
+	_ = client.SetDeadline(time.Time{})
 
 	// 进入 IDLE 模式
 	log.Printf("🔄 IDLE 监听中: %s", w.account.Email)
@@ -578,42 +848,64 @@ func (w *AccountWorker) idleLoop() error {
 		return fmt.Errorf("IDLE 命令失败: %w", err)
 	}
 
+	// 监控底层 IDLE 连接是否提前断开
+	idleErrCh := make(chan error, 1)
+	go func() {
+		idleErrCh <- idleCmd.Wait()
+	}()
+
+	timer := time.NewTimer(w.idleRefreshInterval())
+	defer timer.Stop()
+
 	// 等待以下任一事件:
 	//   1. mailboxCh - 收到 EXISTS (新邮件到达)
-	//   2. 25分钟超时 - IMAP 规定的安全重启间隔
-	//   3. stopCh/shutdownCh - 停止信号
+	//   2. idleErrCh - 服务器主动断开了 IDLE 连接
+	//   3. timer.C   - 安全刷新间隔（默认 10 分钟）
+	//   4. stopCh/shutdownCh/syncCh
 	select {
 	case <-mailboxCh:
-		// ⭐ 收到服务器推送的新邮件通知！
-		idleCmd.Close()
+		_ = idleCmd.Close()
+		graceful = true
 		log.Printf("📬 IDLE 收到新邮件通知: %s", w.account.Email)
-		return nil // 返回主循环执行 syncOnce()
+		return nil
 
-	case <-time.After(w.idleRefreshInterval()):
-		// 周期性退出 IDLE 做一次增量校验，补偿代理或服务器漏掉的通知。
-		idleCmd.Close()
-		log.Printf("⏰ IDLE 超时重启: %s", w.account.Email)
-		return nil // 返回主循环重新进入 IDLE
+	case err := <-idleErrCh:
+		if err != nil && !isIdleClosed(err) {
+			return err
+		}
+		return nil
+
+	case <-timer.C:
+		_ = idleCmd.Close()
+		graceful = true
+		log.Printf("⏰ IDLE 定时刷新: %s", w.account.Email)
+		return nil
 
 	case <-w.stopCh:
-		idleCmd.Close()
+		_ = idleCmd.Close()
+		graceful = true
 		log.Printf("⏹️  IDLE 停止信号: %s", w.account.Email)
 		return nil
 
 	case <-w.shutdownCh:
-		idleCmd.Close()
+		_ = idleCmd.Close()
+		graceful = true
 		return nil
+
 	case <-w.syncCh:
-		idleCmd.Close()
+		_ = idleCmd.Close()
+		graceful = true
 		log.Printf("🔄 收到手动同步请求: %s", w.account.Email)
 		return nil
 	}
 }
 
 func (w *AccountWorker) idleRefreshInterval() time.Duration {
-	// 可靠 IDLE 服务器由推送驱动；每分钟做一次安全校验即可。
-	// 不能复用 5 秒轮询配置，否则会频繁退出 IDLE、重复登录。
-	return time.Minute
+	if w.config != nil && w.config.IMAP.IdleRefreshSec >= 60 {
+		return time.Duration(w.config.IMAP.IdleRefreshSec) * time.Second
+	}
+	// RFC 2177 允许最长 29 分钟；默认 10 分钟刷新一次，避免高频重连与登录。
+	return 10 * time.Minute
 }
 
 // newIMAPClientWithHandler 创建带有 UnilateralDataHandler 的 IMAP 客户端

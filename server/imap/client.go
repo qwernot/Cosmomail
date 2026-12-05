@@ -147,6 +147,16 @@ func (c *IMAPClient) Authenticate() error {
 	return c.authenticateLogin()
 }
 
+// formatAccountIdentity 避免 username 与 email 相同时打印重复的 email@email
+func formatAccountIdentity(username, email string) string {
+	u := strings.TrimSpace(username)
+	e := strings.TrimSpace(email)
+	if u == "" || strings.EqualFold(u, e) {
+		return e
+	}
+	return u + "@" + e
+}
+
 // authenticateOAuth2 使用 XOAUTH2 SASL 进行 OAuth2 认证
 func (c *IMAPClient) authenticateOAuth2() error {
 	providerName := oauth2.ParseAuthType(c.Account.AuthType)
@@ -174,7 +184,7 @@ func (c *IMAPClient) authenticateOAuth2() error {
 	}
 
 	if err := c.Client.Authenticate(saslClient); err != nil {
-		return fmt.Errorf("IMAP XOAUTH2 认证失败 (%s@%s): %w", c.Account.Username, c.Account.Email, err)
+		return fmt.Errorf("IMAP XOAUTH2 认证失败 (%s): %w", formatAccountIdentity(c.Account.Username, c.Account.Email), err)
 	}
 	log.Printf("✅ IMAP XOAUTH2 认证成功: %s [Provider=%s]", c.Account.Email, providerName)
 	return nil
@@ -250,7 +260,7 @@ func (c *IMAPClient) authenticateLogin() error {
 	c.sendClientID()
 
 	if err := c.Client.Login(c.Account.Username, c.Account.Password).Wait(); err != nil {
-		return fmt.Errorf("IMAP 登录失败 (%s@%s): %w", c.Account.Username, c.Account.Email, err)
+		return fmt.Errorf("IMAP 登录失败 (%s): %w", formatAccountIdentity(c.Account.Username, c.Account.Email), err)
 	}
 	log.Printf("✅ IMAP 认证成功: %s", c.Account.Email)
 	return nil
@@ -301,8 +311,73 @@ func (c *IMAPClient) SelectMailbox(name string) (*imap.SelectData, error) {
 	return mbox, nil
 }
 
-// Close 关闭连接
+// Noop 发送 NOOP 命令探测长连接是否仍存活
+func (c *IMAPClient) Noop() error {
+	if c == nil || c.Client == nil {
+		return fmt.Errorf("IMAP 客户端未初始化")
+	}
+	if err := c.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return err
+	}
+	defer func() { _ = c.SetDeadline(time.Time{}) }()
+	return c.Client.Noop().Wait()
+}
+
+// ResolveSentMailbox 通过 IMAP LIST 自动识别“已发送”文件夹名称：
+// 1. 优先匹配 RFC 6154 \Sent 特殊用途属性（适配 Gmail/163/QQ/Outlook 等）
+// 2. 回退匹配常见已发送文件夹名称
+func (c *IMAPClient) ResolveSentMailbox() string {
+	if c == nil || c.Client == nil {
+		return "Sent"
+	}
+	mailboxes, err := c.Client.List("", "*", nil).Collect()
+	if err != nil || len(mailboxes) == 0 {
+		return "Sent"
+	}
+
+	// 第一优先级：\Sent 特殊属性
+	for _, mbox := range mailboxes {
+		for _, attr := range mbox.Attrs {
+			if attr == imap.MailboxAttrSent {
+				return mbox.Mailbox
+			}
+		}
+	}
+
+	// 第二优先级：按常见名称匹配（保留服务器原始大小写）
+	candidates := []string{
+		"sent",
+		"sent messages",
+		"[gmail]/sent mail",
+		"sent items",
+		"已发送",
+	}
+	for _, want := range candidates {
+		for _, mbox := range mailboxes {
+			if strings.EqualFold(strings.TrimSpace(mbox.Mailbox), want) {
+				return mbox.Mailbox
+			}
+		}
+	}
+
+	return "Sent"
+}
+
+// Close 关闭连接（保持非阻塞，兼容 watchdog/超时中止路径）
 func (c *IMAPClient) Close() {
+	c.ForceClose()
+}
+
+// GracefulClose 在正常退出或释放空闲连接时先发送 LOGOUT（带短超时），再关闭底层连接，
+// 避免 QQ/163 等服务器残留未释放会话占用并发连接额度。
+func (c *IMAPClient) GracefulClose() {
+	if c == nil {
+		return
+	}
+	if c.Client != nil && c.conn != nil {
+		_ = c.conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = c.Client.Logout().Wait()
+	}
 	c.ForceClose()
 }
 

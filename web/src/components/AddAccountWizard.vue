@@ -118,9 +118,13 @@ const canProceedNext = computed(() => {
 
 function onSelectProvider(provider) {
   selectedProvider.value = provider
-  // 预填充服务商预设配置
+  // 预填充服务商预设配置（显式映射 smtpHost/smtpPort → smtp_host/smtp_port）
   if (provider.preset) {
-    Object.assign(formData, provider.preset)
+    formData.protocol = provider.preset.protocol || 'imap'
+    formData.host = provider.preset.host || ''
+    formData.port = provider.preset.port || 993
+    formData.smtp_host = provider.preset.smtp_host || provider.preset.smtpHost || ''
+    formData.smtp_port = provider.preset.smtp_port || provider.preset.smtpPort || null
   } else if (provider.key === '__manual__') {
     // 手动配置：清空服务器预填值，让用户自行填写
     formData.host = ''
@@ -152,7 +156,13 @@ function onOAuth2Authorized(tokenData) {
 
 async function handleComplete() {
   try {
-    const submitData = { ...formData }
+    const submitData = {
+      ...formData,
+      port: Number(formData.port) || (formData.protocol === 'pop3' ? 995 : 993),
+      smtp_host: (formData.smtp_host || '').trim(),
+      smtp_port: Number(formData.smtp_port) || 0,
+      sync_days: Number(formData.sync_days) || 30,
+    }
     if (!submitData.username && submitData.email) {
       submitData.username = submitData.email
     }

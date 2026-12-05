@@ -5,9 +5,11 @@ package services
 
 import (
 	"cosmomail/config"
+	"cosmomail/crypto"
 	"cosmomail/imap"
 	"cosmomail/models"
 	"fmt"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -130,25 +132,74 @@ func (s *AccountService) Update(id uint, req models.AccountRequest) (*models.Acc
 		return nil, err
 	}
 
+	protocol := strings.TrimSpace(req.Protocol)
+	if protocol == "" {
+		protocol = account.Protocol
+	}
+	if protocol == "" {
+		protocol = "imap"
+	}
+
+	port := req.Port
+	if port <= 0 {
+		port = models.DefaultPort(protocol)
+	}
+
+	imapHost := strings.TrimSpace(req.Host)
+	smtpHost := strings.TrimSpace(req.SmtpHost)
+	if smtpHost == "" && imapHost != "" {
+		smtpHost = models.InferSMTPHost(imapHost)
+	}
+	smtpPort := req.SmtpPort
+	if smtpPort <= 0 {
+		if smtpHost != "" {
+			smtpPort = models.DefaultSmtpPort(smtpHost)
+		} else {
+			smtpPort = models.DefaultSmtpPort(imapHost)
+		}
+	}
+
+	syncMode := strings.TrimSpace(req.SyncMode)
+	if syncMode == "" {
+		syncMode = account.SyncMode
+	}
+	syncDays := req.SyncDays
+	if syncDays <= 0 {
+		syncDays = account.SyncDays
+		if syncDays <= 0 {
+			syncDays = 30
+		}
+	}
+
 	updates := map[string]interface{}{
-		"name":             req.Name,
-		"email":            req.Email,
-		"protocol":         req.Protocol,
-		"imap_host":        req.Host,
-		"port":             req.Port,
-		"smtp_host":        req.SmtpHost,
-		"smtp_port":        req.SmtpPort,
-		"username":         req.Username,
+		"name":             strings.TrimSpace(req.Name),
+		"email":            strings.TrimSpace(req.Email),
+		"protocol":         protocol,
+		"imap_host":        imapHost,
+		"port":             port,
+		"smtp_host":        smtpHost,
+		"smtp_port":        smtpPort,
+		"username":         strings.TrimSpace(req.Username),
 		"proxy_enabled":    req.ProxyEnabled,
-		"proxy_url":        req.ProxyURL,
-		"sync_mode":        req.SyncMode,
-		"sync_days":        req.SyncDays,
+		"proxy_url":        strings.TrimSpace(req.ProxyURL),
+		"sync_mode":        syncMode,
+		"sync_days":        syncDays,
 		"delete_on_server": req.DeleteOnServer,
 	}
 
-	// 仅在提供了新密码时更新密码字段
+	// 若账号此前处于 error 状态，保存新配置/密码后自动恢复为 active 并清空报错信息
+	if account.Status == "error" {
+		updates["status"] = "active"
+		updates["error_msg"] = ""
+	}
+
+	// 仅在提供了新密码时更新密码字段（GORM Updates(map) 不会加密 map 中的值，必须显式加密）
 	if req.Password != "" {
-		updates["password"] = req.Password
+		encrypted, err := crypto.Encrypt(req.Password)
+		if err != nil {
+			return nil, fmt.Errorf("加密密码失败: %w", err)
+		}
+		updates["password"] = encrypted
 	}
 
 	if err := s.db.Model(&account).Updates(updates).Error; err != nil {
@@ -159,9 +210,11 @@ func (s *AccountService) Update(id uint, req models.AccountRequest) (*models.Acc
 	s.db.First(&account, id)
 	resp := s.toResponse(account)
 
-	// 重启该账号的 Worker 使配置生效
-	if pool := imap.GlobalPool(); pool != nil {
-		pool.RestartWorker(&account)
+	// 若未停用，则重启该账号的 Worker 使配置生效
+	if account.Status != "disabled" {
+		if pool := imap.GlobalPool(); pool != nil {
+			pool.RestartWorker(&account)
+		}
 	}
 
 	return &resp, nil

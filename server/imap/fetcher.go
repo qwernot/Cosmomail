@@ -49,9 +49,21 @@ func (f *Fetcher) SyncMailbox(client *IMAPClient) (int, error) {
 	return f.syncMailbox(client, "INBOX", "inbox")
 }
 
-// SyncSentMailbox 同步已发送文件夹（Sent），返回新增/更新的邮件数量
+// SyncSentMailbox 同步已发送文件夹（自动识别 \Sent 特殊用途文件夹），返回新增/更新的邮件数量
 func (f *Fetcher) SyncSentMailbox(client *IMAPClient) (int, error) {
-	return f.syncMailbox(client, "Sent", "sent")
+	return f.SyncSentMailboxWithName(client, client.ResolveSentMailbox())
+}
+
+// SyncSentMailboxWithName 使用已解析的已发送文件夹名称执行同步，避免每轮重复 LIST
+func (f *Fetcher) SyncSentMailboxWithName(client *IMAPClient, mailboxName string) (int, error) {
+	if strings.TrimSpace(mailboxName) == "" {
+		mailboxName = "Sent"
+	}
+	return f.syncMailbox(client, mailboxName, "sent")
+}
+
+func isProductionEnv() bool {
+	return strings.EqualFold(os.Getenv("COSMOMAIL_ENV"), "production")
 }
 
 // syncMailbox 同步指定邮箱账号的指定 IMAP 文件夹
@@ -261,6 +273,17 @@ func (f *Fetcher) parseMessage(client *IMAPClient, buf *imapclient.FetchMessageB
 		return nil, nil, nil // 已存在，跳过
 	}
 
+	// 本地通过 SMTP 发送并保存的记录初始 message_uid=0；如果远端已发送文件夹同步到同一封邮件，
+	// 直接回填其 message_uid 即可，避免在已发送列表中出现重复条目。
+	if f.folder == "sent" && messageID != "" && !strings.HasPrefix(messageID, "<auto-account-") {
+		var localSent models.Mail
+		if err := f.db.Where("account_id = ? AND folder = ? AND message_id = ? AND message_uid = 0",
+			client.Account.ID, f.folder, messageID).First(&localSent).Error; err == nil {
+			_ = f.db.Model(&localSent).Update("message_uid", uint32(buf.UID)).Error
+			return nil, nil, nil
+		}
+	}
+
 	// 获取发件人（v2 的 Address 是值类型）
 	fromAddr := extractIMAPAddressList(envelope.From)
 	toAddr := extractIMAPAddressList(envelope.To)
@@ -424,12 +447,16 @@ func (f *Fetcher) fetchBody(client *IMAPClient, uid imap.UID, mailID uint) (*Bod
 			// 只处理单部分（附件/文本），跳过 multipart
 			if singlePart, ok := part.(*imap.BodyStructureSinglePart); ok && partID != "" {
 				partSizes[partID] = int64(singlePart.Size)
-				log.Printf("🔍 [DEBUG] BODYSTRUCTURE Part=%s, Size=%d, Type=%s/%s",
-					partID, singlePart.Size, singlePart.Type, singlePart.Subtype)
+				if !isProductionEnv() {
+					log.Printf("🔍 [DEBUG] BODYSTRUCTURE Part=%s, Size=%d, Type=%s/%s",
+						partID, singlePart.Size, singlePart.Type, singlePart.Subtype)
+				}
 			}
 			return true // 继续遍历子部分
 		})
-		log.Printf("🔍 [DEBUG] 从 BODYSTRUCTURE 获取到 %d 个 Part 大小信息", len(partSizes))
+		if !isProductionEnv() {
+			log.Printf("🔍 [DEBUG] 从 BODYSTRUCTURE 获取到 %d 个 Part 大小信息", len(partSizes))
+		}
 	}
 
 	// 准备附件存储目录（仅当 mailID 可用时）
@@ -634,22 +661,32 @@ func (f *Fetcher) parseEntity(entity *message.Entity, result *BodyResult, mailID
 
 	// 处理文本内容
 	charset := strings.ToLower(strings.Trim(params["charset"], "\"' \t"))
-	log.Printf("🔍 [CHARSET-DEBUG] mediaType=%s, raw_charset=%q, trimmed_charset=%q", mediaType, params["charset"], charset)
+	if !isProductionEnv() {
+		log.Printf("🔍 [CHARSET-DEBUG] mediaType=%s, raw_charset=%q, trimmed_charset=%q", mediaType, params["charset"], charset)
+	}
 	switch {
 	case strings.HasPrefix(mediaType, "text/plain"):
 		textData, _ := io.ReadAll(entity.Body)
-		log.Printf("🔍 [CHARSET-DEBUG] text/plain: data_len=%d, first_40bytes_hex=%x, isUTF8=%v, will_decode_with=%q",
-			len(textData), textData[:min(40, len(textData))], isUTF8(string(textData)), charset)
+		if !isProductionEnv() {
+			log.Printf("🔍 [CHARSET-DEBUG] text/plain: data_len=%d, first_40bytes_hex=%x, isUTF8=%v, will_decode_with=%q",
+				len(textData), textData[:min(40, len(textData))], isUTF8(string(textData)), charset)
+		}
 		result.TextBody = decodeTextContentWithCharset(textData, charset)
-		log.Printf("🔍 [CHARSET-DEBUG] textBody after decode: len=%d, first_80chars=%q",
-			len(result.TextBody), truncateString(result.TextBody, 80))
+		if !isProductionEnv() {
+			log.Printf("🔍 [CHARSET-DEBUG] textBody after decode: len=%d, first_80chars=%q",
+				len(result.TextBody), truncateString(result.TextBody, 80))
+		}
 	case strings.HasPrefix(mediaType, "text/html"):
 		htmlData, _ := io.ReadAll(entity.Body)
-		log.Printf("🔍 [CHARSET-DEBUG] text/html: data_len=%d, first_40bytes_hex=%x, isUTF8=%v, will_decode_with=%q",
-			len(htmlData), htmlData[:min(40, len(htmlData))], isUTF8(string(htmlData)), charset)
+		if !isProductionEnv() {
+			log.Printf("🔍 [CHARSET-DEBUG] text/html: data_len=%d, first_40bytes_hex=%x, isUTF8=%v, will_decode_with=%q",
+				len(htmlData), htmlData[:min(40, len(htmlData))], isUTF8(string(htmlData)), charset)
+		}
 		result.HTMLBody = decodeTextContentWithCharset(htmlData, charset)
-		log.Printf("🔍 [CHARSET-DEBUG] htmlBody after decode: len=%d, first_80chars=%q",
-			len(result.HTMLBody), truncateString(result.HTMLBody, 80))
+		if !isProductionEnv() {
+			log.Printf("🔍 [CHARSET-DEBUG] htmlBody after decode: len=%d, first_80chars=%q",
+				len(result.HTMLBody), truncateString(result.HTMLBody, 80))
+		}
 	}
 }
 

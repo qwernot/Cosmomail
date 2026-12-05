@@ -452,7 +452,14 @@ async function handleTest() {
   testResult.value = null
 
   try {
-    await testConnection({ ...form, username: effectiveUsername })
+    await testConnection({
+      ...form,
+      username: effectiveUsername,
+      port: Number(form.port) || defaultPort.value,
+      smtp_host: (form.smtp_host || '').trim(),
+      smtp_port: Number(form.smtp_port) || 0,
+      sync_days: Number(form.sync_days) || 30,
+    })
     testResult.value = { success: true, message: '✅ 连接成功！配置正确' }
   } catch (e) {
     testResult.value = { success: false, message: `❌ 连接失败：${e.message}` }
@@ -465,8 +472,14 @@ async function handleSubmit() {
   submitting.value = true
   
   try {
-    // 用户名为空时自动使用邮箱地址
-    const submitData = { ...form }
+    // 规整数值字段，避免清空端口时 v-model.number 传入 "" 导致后端 JSON 解析失败
+    const submitData = {
+      ...form,
+      port: Number(form.port) || defaultPort.value,
+      smtp_host: (form.smtp_host || '').trim(),
+      smtp_port: Number(form.smtp_port) || 0,
+      sync_days: Number(form.sync_days) || 30,
+    }
     if (!submitData.username && submitData.email) {
       submitData.username = submitData.email
     }
@@ -479,7 +492,7 @@ async function handleSubmit() {
     
     emit('saved')
   } catch (e) {
-    toast.error(isEdit.value ? '保存失败' : '创建失败：' + e.message)
+    toast.error((isEdit.value ? '保存失败：' : '创建失败：') + (e.message || '未知错误'))
   } finally {
     submitting.value = false
   }
